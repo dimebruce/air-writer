@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AirWriter (Web)</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0b0b10; overflow:hidden; font-family: system-ui; }
+    #wrap { position:fixed; inset:0; }
+
+    /* 3 capas: draw (trazo), cursor (guía), UI encima */
+    #draw { position:absolute; inset:0; }
+    #cursor { position:absolute; inset:0; pointer-events:none; }
+
+    #pip {
+      position:absolute; top:18px; left:18px;
+      width:420px; border-radius:16px; overflow:hidden;
+      box-shadow: 0 10px 40px rgba(0,0,0,.45);
+      border: 1px solid rgba(255,255,255,.12);
+      background: rgba(20,20,28,.7);
+      backdrop-filter: blur(6px);
+      z-index: 3;
+    }
+    #pip canvas { width:100%; height:auto; display:block; }
+
+    #hud {
+      position:absolute; left:18px; bottom:18px;
+      padding:10px 12px; border-radius:14px;
+      background: rgba(0,0,0,.45); color:#fff;
+      border: 1px solid rgba(255,255,255,.12);
+      font-size:14px;
+      user-select:none;
+      z-index: 3;
+    }
+    #btns { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; }
+    button {
+      appearance:none; border:1px solid rgba(255,255,255,.18);
+      background: rgba(255,255,255,.08); color:#fff;
+      padding:8px 10px; border-radius:12px; cursor:pointer;
+    }
+    button:hover { background: rgba(255,255,255,.12); }
+    .k { opacity:.9; padding:2px 6px; border:1px solid rgba(255,255,255,.2); border-radius:8px; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="draw"></canvas>
+    <canvas id="cursor"></canvas>
+
+    <div id="pip">
+      <canvas id="pipCanvas"></canvas>
+    </div>
+
+    <div id="hud">
+      <div id="status">Cargando modelo...</div>
+      <div id="btns">
+        <button id="clearBtn">Limpiar (<span class="k">C</span>)</button>
+        <button id="toggleBtn">Dibujar: ON</button>
+      </div>
+      <div style="margin-top:6px; opacity:.85">
+        Pinch (índice+pulgar) para dibujar · <span class="k">C</span> limpia · <span class="k">ESC</span> pausa
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver, DrawingUtils }
+      from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    // Canvas de trazos
+    const draw = document.getElementById("draw");
+    const dctx = draw.getContext("2d");
+
+    // Canvas del cursor (se borra cada frame)
+    const cursorCanvas = document.getElementById("cursor");
+    const cctx = cursorCanvas.getContext("2d");
+
+    // PiP
+    const pipCanvas = document.getElementById("pipCanvas");
+    const pctx = pipCanvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    const clearBtn = document.getElementById("clearBtn");
+    const toggleBtn = document.getElementById("toggleBtn");
+
+    // ====== Ajustes (tuning para escribir mejor) ======
+    const PIP_W = 420;
+
+    const BRUSH_CORE = 4;
+    const BRUSH_GLOW = 18;
+
+    const PINCH_RATIO = 0.32;   // más bajo = más estricto
+    const ALPHA = 0.45;         // más bajo = más estable (menos temblor)
+    const MAX_JUMP = 140;       // corta saltos antes (menos rayones raros)
+
+    const STABLE_FRAMES_ON  = 3; // “modo pluma”: pinch estable para empezar
+    const STABLE_FRAMES_OFF = 2; // pinch estable para soltar
+
+    const MIN_STEPS = 18;       // continuidad del trazo
+    const MAX_STEPS = 120;
+
+    // Cursor
+    const CURSOR_R = 14;
+    const CURSOR_DOT = 4;
+    // ================================================
+
+    let enabledDraw = true;
+    let prev = null;
+    let sx = null, sy = null;
+
+    // hysteresis pinch
+    let pinchOnCount = 0;
+    let pinchOffCount = 0;
+    let penDownStable = false;
+
+    // cursor state
+    let cursor = { x: 0, y: 0, visible: false, down: false };
+
+    function resize() {
+      draw.width = window.innerWidth;
+      draw.height = window.innerHeight;
+      cursorCanvas.width = window.innerWidth;
+      cursorCanvas.height = window.innerHeight;
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function clearCanvas() {
+      dctx.clearRect(0, 0, draw.width, draw.height);
+      prev = null;
+    }
+
+    clearBtn.onclick = clearCanvas;
+    toggleBtn.onclick = () => {
+      enabledDraw = !enabledDraw;
+      toggleBtn.textContent = `Dibujar: ${enabledDraw ? "ON" : "OFF"}`;
+      prev = null;
+      penDownStable = false;
+      pinchOnCount = 0;
+      pinchOffCount = 0;
+    };
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key.toLowerCase() === "c") clearCanvas();
+      if (e.key === "Escape") {
+        enabledDraw = !enabledDraw;
+        toggleBtn.textContent = `Dibujar: ${enabledDraw ? "ON" : "OFF"}`;
+        prev = null;
+        penDownStable = false;
+        pinchOnCount = 0;
+        pinchOffCount = 0;
+      }
+    });
+
+    // Video (oculto)
+    const video = document.createElement("video");
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true;
+
+    // 1) Cámara
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user" },
+      audio: false
+    });
+    video.srcObject = stream;
+    await new Promise(r => video.onloadedmetadata = r);
+    await video.play();
+
+    // 2) Modelo
+    statusEl.textContent = "Cargando modelo de manos...";
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+
+    const handLandmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+      },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+
+    const du = new DrawingUtils(pctx);
+
+    // Ajusta PiP canvas al aspect real del video
+    const vw = video.videoWidth, vh = video.videoHeight;
+    pipCanvas.width = PIP_W;
+    pipCanvas.height = Math.round(PIP_W * (vh / vw));
+
+    statusEl.textContent = "Listo. Haz pinch para escribir.";
+
+    function dist(ax, ay, bx, by) {
+      return Math.hypot(ax - bx, ay - by);
+    }
+
+    function drawGlowLine(x1, y1, x2, y2) {
+      const maxd = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1));
+      const steps = Math.min(MAX_STEPS, Math.max(MIN_STEPS, Math.floor(maxd / 10)));
+
+      let lx = x1, ly = y1;
+      dctx.lineCap = "round";
+      dctx.lineJoin = "round";
+
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const x = x1 + (x2 - x1) * t;
+        const y = y1 + (y2 - y1) * t;
+
+        // glow
+        dctx.strokeStyle = "rgba(255,210,100,0.15)";
+        dctx.lineWidth = BRUSH_GLOW;
+        dctx.beginPath();
+        dctx.moveTo(lx, ly);
+        dctx.lineTo(x, y);
+        dctx.stroke();
+
+        // core
+        dctx.strokeStyle = "rgba(255,210,100,0.9)";
+        dctx.lineWidth = BRUSH_CORE;
+        dctx.beginPath();
+        dctx.moveTo(lx, ly);
+        dctx.lineTo(x, y);
+        dctx.stroke();
+
+        lx = x; ly = y;
+      }
+    }
+
+    function renderCursor() {
+      cctx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
+      if (!cursor.visible) return;
+
+      const x = cursor.x, y = cursor.y;
+      const down = cursor.down;
+
+      // glow
+      cctx.lineCap = "round";
+      cctx.lineJoin = "round";
+
+      cctx.strokeStyle = down ? "rgba(255,210,100,0.25)" : "rgba(255,255,255,0.16)";
+      cctx.lineWidth = 16;
+      cctx.beginPath();
+      cctx.arc(x, y, CURSOR_R, 0, Math.PI * 2);
+      cctx.stroke();
+
+      // ring
+      cctx.strokeStyle = down ? "rgba(255,210,100,0.95)" : "rgba(255,255,255,0.75)";
+      cctx.lineWidth = 2;
+      cctx.beginPath();
+      cctx.arc(x, y, CURSOR_R, 0, Math.PI * 2);
+      cctx.stroke();
+
+      // dot
+      cctx.fillStyle = down ? "rgba(255,210,100,0.95)" : "rgba(255,255,255,0.9)";
+      cctx.beginPath();
+      cctx.arc(x, y, CURSOR_DOT, 0, Math.PI * 2);
+      cctx.fill();
+    }
+
+    function loop() {
+      const now = performance.now();
+
+      // PiP: dibuja cámara (espejo)
+      pctx.save();
+      pctx.clearRect(0, 0, pipCanvas.width, pipCanvas.height);
+      pctx.scale(-1, 1);
+      pctx.drawImage(video, -pipCanvas.width, 0, pipCanvas.width, pipCanvas.height);
+      pctx.restore();
+
+      const res = handLandmarker.detectForVideo(video, now);
+
+      if (!res.landmarks || res.landmarks.length === 0) {
+        statusEl.textContent = enabledDraw ? "No veo la mano" : "Pausado (ESC)";
+        prev = null;
+        pinchOnCount = 0;
+        pinchOffCount = 0;
+        penDownStable = false;
+        cursor.visible = false;
+        renderCursor();
+        requestAnimationFrame(loop);
+        return;
+      }
+
+      const lm = res.landmarks[0];
+
+      // Landmarks en PiP
+      du.drawLandmarks(lm, { radius: 2 });
+      du.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS);
+
+      // Pinch ratio robusto
+      const idx = lm[8], thb = lm[4], wrist = lm[0], mcp = lm[9];
+      const pinch = dist(idx.x, idx.y, thb.x, thb.y);
+      const scale = dist(wrist.x, wrist.y, mcp.x, mcp.y) + 1e-6;
+      const pinchRatio = pinch / scale;
+
+      const pinchNow = enabledDraw && (pinchRatio < PINCH_RATIO);
+
+      // Modo pluma
+      if (pinchNow) { pinchOnCount++; pinchOffCount = 0; }
+      else { pinchOffCount++; pinchOnCount = 0; }
+
+      if (!penDownStable && pinchOnCount >= STABLE_FRAMES_ON) penDownStable = true;
+      if (penDownStable && pinchOffCount >= STABLE_FRAMES_OFF) penDownStable = false;
+
+      // ✅ ESPEJO CORRECTO PARA DIBUJO
+      let x = (1 - idx.x) * draw.width;
+      let y = idx.y * draw.height;
+
+      // Suavizado EMA
+      if (sx == null) { sx = x; sy = y; }
+      sx = (1 - ALPHA) * sx + ALPHA * x;
+      sy = (1 - ALPHA) * sy + ALPHA * y;
+
+      // cursor siempre visible
+      cursor.x = sx;
+      cursor.y = sy;
+      cursor.visible = true;
+      cursor.down = penDownStable;
+      renderCursor();
+
+      // dibujar
+      if (penDownStable) {
+        statusEl.textContent = "✍️ Dibujando (pinch)";
+        if (prev) {
+          const jump = Math.hypot(sx - prev.x, sy - prev.y);
+          if (jump > MAX_JUMP) prev = { x: sx, y: sy };
+          else {
+            drawGlowLine(prev.x, prev.y, sx, sy);
+            prev = { x: sx, y: sy };
+          }
+        } else prev = { x: sx, y: sy };
+      } else {
+        statusEl.textContent = enabledDraw ? "👌 Pinch para dibujar" : "Pausado (ESC)";
+        prev = null;
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
